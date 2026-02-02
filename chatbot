@@ -1,0 +1,113 @@
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from sentence_transformers import SentenceTransformer, util
+
+# Load models
+tokenizer = AutoTokenizer.from_pretrained("microsoft/DialoGPT-medium")
+model = AutoModelForCausalLM.from_pretrained("microsoft/DialoGPT-medium")
+similarity_model = SentenceTransformer("all-MiniLM-L6-v2")
+tokenizer.pad_token = tokenizer.eos_token
+
+# Knowledge base
+knowledge_base = {
+    "who are the creators of this project?": "The creator is Arif Zarbaliyev.",
+    "tell me about arif zarbaliyev": "Arif Zarbaliyev is from Azerbaijan and studies at AEH.",
+    "where do the creators study?": "They study at Vizja.",
+    "what does arif like to do?": "Arif loves to eat and write code."
+}
+
+# User memory
+user_memory = {"name": None}
+
+def match_question(query):
+    query_embedding = similarity_model.encode(query, convert_to_tensor=True)
+    questions = list(knowledge_base.keys())
+    embeddings = similarity_model.encode(questions, convert_to_tensor=True)
+    scores = util.pytorch_cos_sim(query_embedding, embeddings)
+    best_idx = torch.argmax(scores).item()
+    return questions[best_idx], scores[0][best_idx].item()
+
+def handle_personal_info(text):
+    if "my name is" in text:
+        name = text.split("is")[-1].strip()
+        user_memory["name"] = name
+        return f"Nice to meet you, {name}. I will remember your name."
+    elif "what is my name" in text:
+        if user_memory["name"]:
+            return f"Your name is {user_memory['name']}."
+        else:
+            return "I don't know your name yet."
+    return None
+
+def is_factual_question(text):
+    keywords = ["who", "what", "where", "when", "why", "how many", "how much"]
+    return any(text.startswith(k) for k in keywords)
+
+def is_small_talk(text):
+    small_talk = [
+        "hi", "hello", "hey", "how are you", "what's up", "sup",
+        "good morning", "good evening", "good night", "yo"
+    ]
+    return text in small_talk or text.startswith("how are you")
+
+def chatbot():
+    print("Chatbot: Hi! I'm your AI chatbot. Type 'bye' to exit.")
+
+    while True:
+        user_input = input("You: ").strip().lower()
+
+        if user_input == "bye":
+            print("Chatbot: Goodbye!")
+            break
+
+        if not user_input:
+            print("Chatbot: Please type something.")
+            continue
+
+        # Handle name memory
+        personal = handle_personal_info(user_input)
+        if personal:
+            print("Chatbot:", personal)
+            continue
+
+        # Check knowledge base
+        best_match, similarity = match_question(user_input)
+        if similarity > 0.8:
+            print("Chatbot:", knowledge_base[best_match])
+            continue
+
+        # Generate AI response
+        encoded = tokenizer(
+            user_input + tokenizer.eos_token,
+            return_tensors="pt",
+            padding=True
+        )
+
+        response_ids = model.generate(
+            input_ids=encoded["input_ids"],
+            attention_mask=encoded["attention_mask"],
+            max_length=150,
+            pad_token_id=tokenizer.eos_token_id,
+            temperature=0.7,
+            top_k=40,
+            top_p=0.85,
+            repetition_penalty=1.2,
+            do_sample=True
+        )
+
+        response = tokenizer.decode(
+            response_ids[:, encoded["input_ids"].shape[-1]:][0],
+            skip_special_tokens=True
+        )
+
+        print("Chatbot:", response)
+
+        # Learn only unknown factual questions
+        if is_factual_question(user_input) and not is_small_talk(user_input) and similarity < 0.7:
+            print("Chatbot: I don't know that. Can you teach me?")
+            answer = input("You: ").strip()
+            if answer:
+                knowledge_base[user_input] = answer
+                print("Chatbot: Thanks! I learned something new.")
+
+chatbot()
